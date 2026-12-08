@@ -1,240 +1,218 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
-//! SigmaOS-irq-management: irq management component model.
+//! SigmaOS-irq-management — interrupt inventory & affinity inspection.
 //!
-//! Real implementation: managements, events, validation, deterministic storage.
-//! Replaces the placeholder stub.
+//! Parses /proc/interrupts, per-IRQ affinity masks, and balance
+//! hints (e.g. IRQs pinned to CPU0, unbound MSI-X vectors).
 
-use std::collections::BTreeMap;
-use std::fmt;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Management {
-    pub id: String,
-    pub name: String,
-    pub kind: String,
-    pub detail: String,
+/// CPU count.
+pub fn cpu_count() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Event {
-    pub id: String,
-    pub subject: String,
-    pub detail: String,
-    pub timestamp: u64,
+/// One interrupt line from /proc/interrupts.
+#[derive(Debug, Clone)]
+pub struct IrqLine {
+    pub irq: u32,
+    pub counts: Vec<u64>,          // per-CPU counts
+    pub name: String,              // e.g. IR-PCI-MSIX-...
+    pub type_edge: Option<String>, // e.g. "8-edge"
+    pub device: Option<String>,    // trailing device name (e.g. vmd0)
 }
 
-#[derive(Debug)]
-pub enum IrqManagementError {
-    EmptyManagementName,
-    DuplicateManagement(String),
-    EmptyEventSubject,
-    Io(std::io::Error),
-    CorruptLine(usize),
-}
-
-impl fmt::Display for IrqManagementError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptyManagementName => write!(f, "management name must not be empty"),
-            Self::DuplicateManagement(id) => write!(f, "duplicate management {:?}", id),
-            Self::EmptyEventSubject => write!(f, "event subject must not be empty"),
-            Self::Io(e) => write!(f, "io error: {e}"),
-            Self::CorruptLine(n) => write!(f, "corrupt store line {n}"),
-        }
+impl IrqLine {
+    pub fn total(&self) -> u64 {
+        self.counts.iter().sum()
+    }
+    pub fn hot_cpu(&self) -> Option<(usize, u64)> {
+        self.counts
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, c)| *c)
+            .map(|(i, c)| (i, *c))
     }
 }
 
-impl std::error::Error for IrqManagementError {}
-
-pub struct IrqManagement {
-    pub name: String,
-    managements: BTreeMap<String, Management>,
-    events: BTreeMap<String, Event>,
-}
-
-impl IrqManagement {
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            managements: BTreeMap::new(),
-            events: BTreeMap::new(),
+/// Parse /proc/interrupts text.
+pub fn parse_interrupts(text: &str) -> Vec<IrqLine> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let l = line.trim();
+        if l.is_empty() || l.starts_with(" IRQ") || l.starts_with('#') {
+            continue;
         }
-    }
-
-    pub fn add_management(&mut self, item: Management) -> Result<(), IrqManagementError> {
-        if item.name.trim().is_empty() {
-            return Err(IrqManagementError::EmptyManagementName);
-        }
-        let id = item.id.clone();
-        if self.managements.contains_key(&id) {
-            return Err(IrqManagementError::DuplicateManagement(id.clone()));
-        }
-        self.managements.insert(id, item);
-        Ok(())
-    }
-
-    pub fn management_count(&self) -> usize {
-        self.managements.len()
-    }
-
-    pub fn get_management(&self, id: &str) -> Option<&Management> {
-        self.managements.get(id)
-    }
-
-    pub fn add_event(&mut self, event: Event) -> Result<(), IrqManagementError> {
-        if event.subject.trim().is_empty() {
-            return Err(IrqManagementError::EmptyEventSubject);
-        }
-        self.events.insert(event.id.clone(), event);
-        Ok(())
-    }
-
-    pub fn event_count(&self) -> usize {
-        self.events.len()
-    }
-
-    pub fn get_event(&self, id: &str) -> Option<&Event> {
-        self.events.get(id)
-    }
-    /// Iterate all items in deterministic (id-sorted) order.
-    pub fn managements(&self) -> impl Iterator<Item = &Management> {
-        self.managements.values()
-    }
-
-    /// Iterate all events in deterministic (id-sorted) order.
-    pub fn events(&self) -> impl Iterator<Item = &Event> {
-        self.events.values()
-    }
-
-    /// Persist items and events to `path` in a tab-separated text format.
-    /// Field tabs/newlines are flattened to spaces on write.
-    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let flat = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-        let mut out = String::new();
-        for it in self.managements.values() {
-            out.push_str(&format!(
-                "M\t{}\t{}\t{}\t{}\n",
-                flat(&it.id),
-                flat(&it.name),
-                flat(&it.kind),
-                flat(&it.detail)
-            ));
-        }
-        for e in self.events.values() {
-            out.push_str(&format!(
-                "E\t{}\t{}\t{}\t{}\n",
-                flat(&e.id),
-                flat(&e.subject),
-                flat(&e.detail),
-                e.timestamp
-            ));
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, out)
-    }
-
-    /// Load items and events previously written by `save_to`.
-    /// Missing files yield an empty store; malformed lines are rejected.
-    pub fn load_from(path: &std::path::Path) -> Result<Self, IrqManagementError> {
-        let mut store = Self::new("default");
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
-            Err(e) => return Err(IrqManagementError::Io(e)),
+        let Some((irq_s, rest)) = l.split_once(':') else {
+            continue;
         };
-        for (lineno, line) in text.lines().enumerate() {
-            let bad = || IrqManagementError::CorruptLine(lineno + 1);
-            let fields: Vec<&str> = line.split('\t').collect();
-            match fields.as_slice() {
-                ["M", id, name, kind, detail] => {
-                    store
-                        .add_management(Management {
-                            id: (*id).into(),
-                            name: (*name).into(),
-                            kind: (*kind).into(),
-                            detail: (*detail).into(),
-                        })
-                        .map_err(|_| bad())?;
+        let Ok(irq) = irq_s.trim().parse::<u32>() else {
+            continue;
+        };
+        let toks: Vec<&str> = rest.split_whitespace().collect();
+        let mut counts = Vec::new();
+        let mut idx = 0;
+        while idx < toks.len() {
+            match toks[idx].parse::<u64>() {
+                Ok(v) => {
+                    counts.push(v);
+                    idx += 1;
                 }
-                ["E", id, subject, detail, ts] => {
-                    let timestamp = ts.parse::<u64>().map_err(|_| bad())?;
-                    store
-                        .add_event(Event {
-                            id: (*id).into(),
-                            subject: (*subject).into(),
-                            detail: (*detail).into(),
-                            timestamp,
-                        })
-                        .map_err(|_| bad())?;
-                }
-                _ => return Err(bad()),
+                Err(_) => break,
             }
         }
-        Ok(store)
+        if counts.is_empty() {
+            continue;
+        }
+        // remaining tokens: [name words...] [N-edge|N-level] [device?]
+        let tail = &toks[idx..];
+        let type_pos = tail
+            .iter()
+            .position(|t| t.ends_with("-edge") || t.ends_with("-level"));
+        let (name, type_edge, device) = match type_pos {
+            Some(p) => (
+                tail[..p].join(" "),
+                Some(tail[p].to_string()),
+                tail.get(p + 1).map(|s| s.to_string()),
+            ),
+            None => (tail.join(" "), None, None),
+        };
+        out.push(IrqLine {
+            irq,
+            counts,
+            name,
+            type_edge,
+            device,
+        });
     }
+    out
+}
+
+/// Read /proc/interrupts live.
+pub fn live_interrupts() -> Vec<IrqLine> {
+    std::fs::read_to_string("/proc/interrupts")
+        .map(|t| parse_interrupts(&t))
+        .unwrap_or_default()
+}
+
+/// Read /proc/irq/<n>/smp_affinity_list.
+pub fn affinity_list(irq: u32) -> Option<String> {
+    std::fs::read_to_string(format!("/proc/irq/{irq}/smp_affinity_list"))
+        .ok()
+        .map(|s| s.trim().to_string())
+}
+
+/// Read /proc/irq/<n>/smp_affinity (hex mask).
+pub fn affinity_mask(irq: u32) -> Option<String> {
+    std::fs::read_to_string(format!("/proc/irq/{irq}/smp_affinity"))
+        .ok()
+        .map(|s| s.trim().to_string())
+}
+
+/// Parse "0-3,5,7-9" style CPU lists.
+pub fn parse_cpu_list(s: &str) -> Vec<usize> {
+    let mut out = Vec::new();
+    for part in s.trim().split(',') {
+        if let Some((a, b)) = part.split_once('-') {
+            if let (Ok(lo), Ok(hi)) = (a.trim().parse::<usize>(), b.trim().parse::<usize>()) {
+                out.extend(lo..=hi);
+            }
+        } else if let Ok(n) = part.trim().parse::<usize>() {
+            out.push(n);
+        }
+    }
+    out
+}
+
+/// IRQs with non-default affinity (not all CPUs).
+pub fn restricted_irqs() -> Vec<(u32, String)> {
+    let ncpu = cpu_count();
+    let mut out = Vec::new();
+    if let Ok(rd) = std::fs::read_dir("/proc/irq") {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if let Ok(irq) = name.parse::<u32>() {
+                if let Some(list) = affinity_list(irq) {
+                    let cpus = parse_cpu_list(&list);
+                    if !cpus.is_empty() && cpus.len() < ncpu {
+                        out.push((irq, list));
+                    }
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Interrupt balance report: IRQs with >90% of hits on one CPU.
+pub fn imbalance_report(lines: &[IrqLine], threshold: f64) -> Vec<(u32, usize, f64)> {
+    let mut out = Vec::new();
+    for l in lines {
+        let total = l.total();
+        if total < 1000 {
+            continue;
+        } // ignore noise
+        if let Some((cpu, c)) = l.hot_cpu() {
+            let frac = c as f64 / total as f64;
+            if frac >= threshold {
+                out.push((l.irq, cpu, frac));
+            }
+        }
+    }
+    out.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+    out
+}
+
+/// Summary stats.
+pub fn summary(lines: &[IrqLine]) -> (usize, u64, u64) {
+    let total_irqs = lines.len();
+    let grand: u64 = lines.iter().map(|l| l.total()).sum();
+    let max = lines.iter().map(|l| l.total()).max().unwrap_or(0);
+    (total_irqs, grand, max)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn sample_management(id: &str, name: &str) -> Management {
-        Management {
-            id: id.into(),
-            name: name.into(),
-            kind: "default".into(),
-            detail: String::new(),
-        }
+    #[test]
+    fn parse_sample() {
+        let t = "           CPU0       CPU1       CPU2       CPU3       \n \
+                   0:         10         20          5          0   IO-APIC    2-edge      timer\n \
+                   1:          5          0          0          0   IO-APIC    1-edge      i8042\n \
+                 NMI:          0          0          0          0   Non-maskable interrupts\n";
+        let v = parse_interrupts(t);
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[0].irq, 0);
+        assert_eq!(v[0].counts, vec![10, 20, 5, 0]);
+        assert_eq!(v[0].total(), 35);
+        assert_eq!(v[0].device.as_deref(), Some("timer"));
+        assert_eq!(v[1].irq, 1);
     }
 
     #[test]
-    fn test_create() {
-        let m = IrqManagement::new("IrqManagement");
-        assert_eq!(m.name, "IrqManagement");
-        assert_eq!(m.management_count(), 0);
-        assert_eq!(m.event_count(), 0);
+    fn cpu_list_parse() {
+        assert_eq!(parse_cpu_list("0-3,5,7-9"), vec![0, 1, 2, 3, 5, 7, 8, 9]);
+        assert_eq!(parse_cpu_list("4"), vec![4]);
     }
 
     #[test]
-    fn test_add_management() {
-        let mut m = IrqManagement::new("IrqManagement");
-        m.add_management(sample_management("a1", "Alpha")).unwrap();
-        assert_eq!(m.management_count(), 1);
-        assert!(m.get_management("a1").is_some());
-    }
-
-    #[test]
-    fn test_empty_name_rejected() {
-        let mut m = IrqManagement::new("IrqManagement");
-        assert!(m.add_management(sample_management("x", "   ")).is_err());
-    }
-
-    #[test]
-    fn test_duplicate_rejected() {
-        let mut m = IrqManagement::new("IrqManagement");
-        m.add_management(sample_management("x", "One")).unwrap();
-        assert!(m.add_management(sample_management("x", "Two")).is_err());
-    }
-
-    #[test]
-    fn test_event_validation() {
-        let mut m = IrqManagement::new("IrqManagement");
-        let bad = Event {
-            id: "e1".into(),
-            subject: "".into(),
-            detail: String::new(),
-            timestamp: 0,
+    fn imbalance_detected() {
+        let l = IrqLine {
+            irq: 1,
+            counts: vec![5000, 1, 1, 1],
+            name: "x".into(),
+            type_edge: None,
+            device: None,
         };
-        assert!(m.add_event(bad).is_err());
-        let good = Event {
-            id: "e1".into(),
-            subject: "boot".into(),
-            detail: String::new(),
-            timestamp: 1,
-        };
-        m.add_event(good).unwrap();
-        assert_eq!(m.event_count(), 1);
+        let r = imbalance_report(&[l], 0.9);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].1, 0);
+    }
+
+    #[test]
+    fn live_parse_ok() {
+        let v = live_interrupts();
+        assert!(!v.is_empty());
+        assert!(v.iter().any(|l| l.counts.len() == cpu_count()));
     }
 }
