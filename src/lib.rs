@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! SigmaOS-irq-management — interrupt inventory & affinity inspection.
 //!
 //! Parses /proc/interrupts, per-IRQ affinity masks, and balance
