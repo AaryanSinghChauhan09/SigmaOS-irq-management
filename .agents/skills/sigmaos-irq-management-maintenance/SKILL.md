@@ -1,6 +1,6 @@
 ---
 name: sigmaos-irq-management-maintenance
-description: Maintain SigmaOS-irq-management (system): irq management component
+description: "Maintain SigmaOS-irq-management (system): irq management component"
 ---
 
 # SigmaOS-irq-management Maintenance & Parity Skill
