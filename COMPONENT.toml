@@ -3,7 +3,7 @@ name = "SigmaOS-irq-management"
 tier = 2
 stability = "beta"
 language = "rust"
-description = "irq management component"
+description = "interrupt inventory & affinity inspection"
 upstream = []
 
 [contract]
