@@ -1,6 +1,6 @@
 # SigmaOS-irq-management
 
-- **Description:** irq management component
+- **Description:** interrupt inventory & affinity inspection
 - **Language:** rust · **Maturity:** Implemented
 - **Implementation:** Rust crate — 2 source file(s), ~264 non-empty LOC
 - **Tests:** `tests/` present
