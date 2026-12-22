@@ -4,7 +4,7 @@ irq management component
 
 ## Component contract
 
-- **Provides:** component
+- **Provides:** `sigmaos-irq-management`
 - **Maturity:** Implemented
 - **Language:** rust
 
