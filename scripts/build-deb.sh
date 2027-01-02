@@ -61,7 +61,7 @@ trap 'rm -rf "$STAGE"' EXIT
 mkdir -p "${STAGE}/DEBIAN" \
          "${STAGE}/usr/bin" \
          "${STAGE}/usr/share/doc/sigmaos-irq-management"
-install -m 755 "target/${TARGET_SUBDIR}${PROFILE}/SigmaOS-irq-management" \
+install -m 755 "target/${TARGET_SUBDIR}${PROFILE}/SigmaOS_irq_management" \
         "${STAGE}/usr/bin/sigmaos-irq-management"
 install -m 644 debian/copyright \
         "${STAGE}/usr/share/doc/sigmaos-irq-management/copyright"
