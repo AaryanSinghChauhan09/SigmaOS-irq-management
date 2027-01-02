@@ -1,6 +1,7 @@
 ## SigmaOS-irq-management
 
 - [Home](Home.md)
+- [Development-Plan](Development-Plan.md) — SigmaOS-irq-management — Development Plan
 - [irq-management_Wiki](irq-management_Wiki.md) — SigmaOS-irq-management Component Wiki
 
 ## Fleet
